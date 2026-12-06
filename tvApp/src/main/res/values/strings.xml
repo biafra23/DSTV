@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">Dreaming Spanish TV</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_search">Browse &amp; Search</string>
+    <string name="nav_series">Series</string>
+    <string name="nav_my_list">My List</string>
+    <string name="nav_history">History</string>
+    <string name="nav_queue">Queue</string>
+    <string name="nav_progress">Progress</string>
+    <string name="nav_settings">Account &amp; Settings</string>
+</resources>

@@ -1,0 +1,32 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <!-- Deep Navy TV Background -->
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M0,0h320v180h-320z" />
+    <!-- Subtle Warm Orange Diagonal Accent -->
+    <path
+        android:fillColor="#1E293B"
+        android:pathData="M0,125 L320,75 L320,180 L0,180 Z" />
+    <!-- Warm Sun Circle -->
+    <path
+        android:fillColor="#F97316"
+        android:pathData="M95,90 m-36,0 a36,36 0 1,0 72,0 a36,36 0 1,0 -72,0" />
+    <!-- Play Triangle -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M85,73 L113,90 L85,107 Z" />
+    <!-- Stylized Wordmark Bars representing Dreaming Spanish -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M148,74 h96 v12 h-96 z" />
+    <path
+        android:fillColor="#F97316"
+        android:pathData="M148,94 h68 v10 h-68 z" />
+    <path
+        android:fillColor="#94A3B8"
+        android:pathData="M148,112 h48 v6 h-48 z" />
+</vector>
