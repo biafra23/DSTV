@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  # Scope push to main + release tags so a branch push with an open PR does not
+  # build twice (PRs are covered by pull_request below).
+  push:
+    branches: [ "main" ]
+    tags: [ "v*" ]
+  # Unscoped pull_request (any base branch) so part PRs targeting feature/*
+  # branches still get Build and Test (CLAUDE.md, "Multi-PR plans").
+  pull_request:
+  merge_group:
+
+# Cancel superseded runs on a PR when new commits are pushed. Main, tag, and
+# merge_group runs get a unique group per run so none lose their check result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and Test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          # Full history so tvApp/build.gradle.kts's `git describe --tags --always`
+          # resolves the nearest v* release tag accurately.
+          fetch-depth: 0
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      # Verify pr-scope.yml's path-classification rules on every run so a typo
+      # cannot silently skip APK verification jobs.
+      - name: Test PR scope rules
+        run: python3 -I scripts/test_pr_scope.py
+
+      # `build` runs every module's compile, unit tests (:api:testAndroidHostTest,
+      # :shared:testDebugUnitTest/Release, :tvApp:testDebugUnitTest/Release),
+      # Android lint, and debug + release APK assembly.
+      # Cap JVM heaps to fit comfortably inside hosted Linux runner memory.
+      - name: Build and test with Gradle
+        run: |
+          for attempt in 1 2 3; do
+            ./gradlew build \
+              -Dorg.gradle.jvmargs=-Xmx4g \
+              -Dkotlin.daemon.jvmargs=-Xmx2g && exit 0
+            echo "::warning::Gradle build attempt $attempt failed; retrying in 25s (transient dependency resolution?)"
+            sleep 25
+          done
+          echo "::error::Gradle build failed after 3 attempts"
+          exit 1
+
+      - name: Upload test and lint reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-${{ github.sha }}
+          path: |
+            **/build/reports/tests/
+            **/build/test-results/
+            **/build/reports/lint-results*.html
+            **/build/reports/lint-results*.xml
+          if-no-files-found: ignore
+          retention-days: 14
+          overwrite: true

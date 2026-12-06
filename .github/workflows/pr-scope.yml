@@ -1,0 +1,138 @@
+# Classifies what a PR or merge queue entry touches so APK packaging and
+# Android TV manifest/signing gates skip docs-only changes while always running
+# for code, build, workflow, feature/* -> main, full-ci, and release runs.
+#
+# Callers: android-apk.yml.
+# Build and Test (ci.yml) always runs on every PR regardless of scope.
+#
+# FAIL-OPEN: any API error, truncated file list, or unknown path evaluates to
+# `code=true`. Callers must test `needs.scope.outputs.code != 'false'`.
+# The rules are unit-tested by scripts/test_pr_scope.py (run in ci.yml).
+name: PR scope
+
+on:
+  workflow_call:
+    outputs:
+      code:
+        description: "'false' when the change touches only docs and agent instructions"
+        value: ${{ jobs.scope.outputs.code }}
+
+jobs:
+  scope:
+    name: What the PR changes
+    runs-on: ubuntu-latest
+    # Fail-open: never block downstream jobs if scope detection fails.
+    continue-on-error: true
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.scope.outputs.code }}
+    steps:
+      - name: List the change's files and the PR's labels
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+          QUEUE_BASE_REF: ${{ github.event.merge_group.base_ref }}
+          QUEUE_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          QUEUE_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+        run: |
+          python3 - <<'PY'
+          # Pure scoping rules live in decide() and queue_pr() (no I/O);
+          # scripts/test_pr_scope.py loads this block and tests it in ci.yml.
+          import json, os, re, subprocess
+
+          FULL_LABEL = "full-ci"
+          DOCS_DIRS = ("docs/", ".claude/")
+          DOCS_FILES = {"LICENSE", ".github/claude-review-prompt.md"}
+          EVERYTHING = {"code": True}
+          # GitHub lists at most 3000 files of a PR and 300 of a comparison.
+          PR_CAP, COMPARE_CAP = 3000, 300
+          # Supports both 40-char SHA-1 and 64-char SHA-256 commit hashes.
+          QUEUE_BRANCH = re.compile(r"refs/heads/gh-readonly-queue/.+/pr-([0-9]+)-[0-9a-f]{40,64}")
+          SHA = re.compile(r"[0-9a-f]{40,64}")
+
+
+          def docs(path):
+              # A *.md inside a source set could be packaged as an app resource.
+              if path.startswith(DOCS_DIRS) or path in DOCS_FILES:
+                  return True
+              return path.endswith(".md") and "/src/" not in path
+
+
+          def queue_pr(ref):
+              """The PR number encoded in a merge-queue branch ref, or None."""
+              match = QUEUE_BRANCH.fullmatch(ref)
+              return match.group(1) if match else None
+
+
+          def decide(labels, base, head, rows, expected, cap=PR_CAP):
+              """Return (reason, outputs, warn) for a change."""
+              if FULL_LABEL in labels:
+                  return f"The PR carries the label `{FULL_LABEL}`: full build runs.", EVERYTHING, False
+              if base == "main" and head.startswith("feature/"):
+                  return "A feature/ branch into main: full build runs.", EVERYTHING, False
+              if not rows or len(rows) != expected or len(rows) >= cap:
+                  return f"The API listed {len(rows)} files of {expected}.", EVERYTHING, True
+              paths = {path for row in rows for path in row if path}
+              return f"{len(rows)} files changed.", {
+                  "code": any(not docs(path) for path in paths),
+              }, False
+
+
+          def write(reason, flags, warn=False):
+              if warn:
+                  print(f"::warning title=PR scope::{reason} Running full build.")
+              lines = [reason, ""] + [f"- {key}: {'true' if value else 'false'}" for key, value in flags.items()]
+              print("\n".join(lines))
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  for key, value in flags.items():
+                      out.write(f"{key}={'true' if value else 'false'}\n")
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                  summary.write("\n".join(lines) + "\n")
+
+
+          def gh(*args):
+              return subprocess.run(["gh", "api", *args], check=True, capture_output=True, text=True, timeout=120).stdout
+
+
+          def rows_of(text):
+              return [json.loads(line) for line in text.splitlines()]
+
+
+          def main():
+              event = os.environ["EVENT_NAME"]
+              if event not in ("pull_request", "merge_group"):
+                  return write(f"Not a PR ({event}): full build runs.", EVERYTHING)
+              repo = os.environ["GITHUB_REPOSITORY"]
+              queue = event == "merge_group"
+              number = (queue_pr(os.environ.get("QUEUE_REF", "")) or "") if queue else os.environ.get("PR_NUMBER", "")
+              if not number.isdigit():
+                  return write("No PR number in the event.", EVERYTHING, warn=True)
+              try:
+                  pr = json.loads(gh(f"repos/{repo}/pulls/{number}"))
+                  labels = {label["name"] for label in pr["labels"]}
+                  head = pr["head"]["ref"]
+                  if not queue:
+                      base, expected = pr["base"]["ref"], int(pr["changed_files"])
+                      rows = rows_of(gh("--paginate", f"repos/{repo}/pulls/{number}/files?per_page=100",
+                                        "--jq", '.[] | [.filename, .previous_filename // ""]'))
+                      return write(*decide(labels, base, head, rows, expected))
+                  base = os.environ.get("QUEUE_BASE_REF", "").removeprefix("refs/heads/")
+                  base_sha, head_sha = os.environ.get("QUEUE_BASE_SHA", ""), os.environ.get("QUEUE_HEAD_SHA", "")
+                  if not (SHA.fullmatch(base_sha) and SHA.fullmatch(head_sha)):
+                      return write("Unexpected commits in the queue's event.", EVERYTHING, warn=True)
+                  rows = rows_of(gh(f"repos/{repo}/compare/{base_sha}...{head_sha}",
+                                    "--jq", '.files // [] | .[] | [.filename, .previous_filename // ""]'))
+              except Exception as error:  # fail-open
+                  return write(f"Reading the change from the API failed ({error}).", EVERYTHING, warn=True)
+              write(*decide(labels, base, head, rows, len(rows), cap=COMPARE_CAP))
+
+
+          if __name__ == "__main__":
+              main()
+          PY

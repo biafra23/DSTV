@@ -1,0 +1,310 @@
+name: Android TV APK
+
+on:
+  # Build and verify APKs on main, v* release tags, PRs (scoped by pr-scope.yml
+  # so docs-only PRs skip packaging), merge_group, and manual dispatch.
+  push:
+    branches: [ "main" ]
+    tags: [ "v*" ]
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+# Cancel superseded runs on a PR; main, tag, and merge_group runs get unique
+# groups so no landed or release build is cancelled mid-flight.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  scope:
+    name: PR scope
+    uses: ./.github/workflows/pr-scope.yml
+    permissions:
+      contents: read
+      pull-requests: read
+
+  build:
+    name: Build Android TV APKs (debug + unsigned release)
+    needs: scope
+    # Always runs on main, v* tags, and workflow_dispatch (scope outputs 'true'
+    # there). Skips only docs-only PRs / merge_group entries.
+    if: ${{ !cancelled() && needs.scope.outputs.code != 'false' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      # 'true' when tvApp/release-signing-cert.sha256 is committed. On a v* tag,
+      # sign-release runs only then; without it, tags publish the debug APK alone.
+      release-cert: ${{ steps.cert.outputs.present }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # Full history so tvApp/build.gradle.kts's `git describe --tags --always`
+          # stamps the exact tag version into versionName.
+          fetch-depth: 0
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      - name: Build debug and unsigned release APKs
+        run: |
+          for attempt in 1 2 3; do
+            ./gradlew :tvApp:assembleDebug :tvApp:assembleRelease \
+              --stacktrace \
+              -Dorg.gradle.jvmargs=-Xmx4g \
+              -Dkotlin.daemon.jvmargs=-Xmx2g && exit 0
+            echo "::warning::APK build attempt $attempt failed; retrying in 25s (transient dependency resolution?)"
+            sleep 25
+          done
+          echo "::error::APK build failed after 3 attempts"
+          exit 1
+
+      # Verify Android TV manifest invariants, package IDs, and ensure Compose
+      # ui-tooling's exported PreviewActivity never leaks into shipped APKs.
+      - name: Verify Android TV APK manifests and package IDs
+        run: |
+          set -euo pipefail
+          build_tools=$(ls -d "$ANDROID_HOME"/build-tools/*/ \
+            | grep -E '/[0-9]+\.[0-9]+\.[0-9]+/$' | sort -V | tail -n1)
+          aapt2="${build_tools}aapt2"
+          shopt -s nullglob
+
+          check_apk() {
+            local variant=$1 expected_pkg=$2
+            local apks=(tvApp/build/outputs/apk/$variant/*.apk)
+            [ "${#apks[@]}" -eq 1 ] \
+              || { echo "::error::expected exactly 1 $variant APK, found ${#apks[@]}: ${apks[*]}"; exit 1; }
+            local apk="${apks[0]}"
+
+            local pkg
+            pkg=$("$aapt2" dump packagename "$apk")
+            [ "$pkg" = "$expected_pkg" ] \
+              || { echo "::error::$variant APK package is '$pkg', expected '$expected_pkg'"; exit 1; }
+
+            local manifest badging
+            manifest=$("$aapt2" dump xmltree --file AndroidManifest.xml "$apk")
+            badging=$("$aapt2" dump badging "$apk")
+
+            # Fail-closed check that we actually parsed DSTV's manifest.
+            grep -qF '"com.dreamingspanish.tv.TvActivity"' <<<"$manifest" \
+              || { echo "::error::$variant APK manifest missing TvActivity"; exit 1; }
+
+            # Keep Compose ui-tooling's exported PreviewActivity out of all APKs.
+            if grep -F 'androidx.compose.ui.tooling' <<<"$manifest"; then
+              echo "::error::$variant APK declares Compose preview tooling (androidx.compose.ui.tooling); keep it out of shipped APKs"
+              exit 1
+            fi
+
+            # Android TV discoverability invariants.
+            grep -qF '"android.software.leanback"' <<<"$manifest" \
+              || { echo "::error::$variant APK missing android.software.leanback feature"; exit 1; }
+            grep -qF '"android.intent.category.LEANBACK_LAUNCHER"' <<<"$manifest" \
+              || { echo "::error::$variant APK missing LEANBACK_LAUNCHER intent category"; exit 1; }
+            grep -qF '"android.hardware.touchscreen"' <<<"$manifest" \
+              || { echo "::error::$variant APK missing android.hardware.touchscreen declaration"; exit 1; }
+            grep -qE "uses-feature-not-required: name='android\.hardware\.touchscreen'" <<<"$badging" \
+              || { echo "::error::$variant APK must declare android.hardware.touchscreen required=false for Android TV"; exit 1; }
+
+            echo "ok: $variant ($pkg) passed Android TV manifest & tooling checks"
+          }
+
+          check_apk debug com.dreamingspanish.tv.debug
+          check_apk release com.dreamingspanish.tv
+
+      # Rehearse scripts/sign_release_apk.sh on every build using a throwaway key
+      # so runner-image or build-tools drift fails early rather than at tag time.
+      - name: Rehearse release signing with a throwaway key
+        run: |
+          set -euo pipefail
+          chmod +x scripts/sign_release_apk.sh
+          t="$RUNNER_TEMP/sign-rehearsal"
+          mkdir -p "$t"
+          export REHEARSAL_PW=$(openssl rand -hex 24)
+          keytool -genkeypair -keystore "$t/k.p12" -storetype PKCS12 -alias rehearsal \
+            -keyalg RSA -keysize 2048 -validity 1 -dname "CN=DSTV signing rehearsal" \
+            -storepass:env REHEARSAL_PW >/dev/null 2>&1
+          keytool -list -v -keystore "$t/k.p12" -alias rehearsal -storepass:env REHEARSAL_PW \
+            | sed -n 's/.*SHA256: //p' > "$t/pin"
+          apk=$(ls tvApp/build/outputs/apk/release/*.apk | head -n1)
+          ANDROID_RELEASE_CERT_PIN_FILE="$t/pin" \
+          ANDROID_RELEASE_KEYSTORE_BASE64="$(base64 -w0 "$t/k.p12")" \
+          ANDROID_RELEASE_KEYSTORE_PASSWORD="$REHEARSAL_PW" \
+          ANDROID_RELEASE_KEY_ALIAS=rehearsal \
+            scripts/sign_release_apk.sh "$apk" "$t/signed.apk"
+          rm -rf "$t"
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: dstv-android-tv-debug-${{ github.sha }}
+          path: tvApp/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+      - name: Check for pinned release certificate
+        id: cert
+        run: |
+          if [ -f tvApp/release-signing-cert.sha256 ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=No pinned release certificate::tvApp/release-signing-cert.sha256 is not committed yet, so a v* tag will publish the debug APK only."
+          fi
+
+      - name: Upload unsigned release APK for tag signing
+        if: startsWith(github.ref, 'refs/tags/v') && steps.cert.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dstv-android-tv-release-unsigned-${{ github.sha }}
+          path: tvApp/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+  # Isolated tag-only signing job: the ONLY job that receives release keystore
+  # secrets (from the `android-release` environment restricted to v* tags).
+  # Checks out only the signing script and certificate pin; never runs Gradle;
+  # pins actions by full commit SHA.
+  sign-release:
+    name: Sign Android TV release APK
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') && needs.build.outputs.release-cert == 'true'
+    runs-on: ubuntu-latest
+    environment: android-release
+    permissions:
+      contents: read
+    steps:
+      - name: Check out signing script and pinned certificate only
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          sparse-checkout: |
+            scripts/sign_release_apk.sh
+            tvApp/release-signing-cert.sha256
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Download unsigned release APK
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: dstv-android-tv-release-unsigned-${{ github.sha }}
+          path: unsigned
+
+      - name: Sign release APK and verify against pinned certificate
+        env:
+          ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          ANDROID_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
+          ANDROID_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          ANDROID_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          chmod +x scripts/sign_release_apk.sh
+          shopt -s nullglob
+          apks=(unsigned/*.apk)
+          [ "${#apks[@]}" -eq 1 ] \
+            || { echo "::error::expected exactly 1 unsigned APK, found ${#apks[@]}: ${apks[*]}"; exit 1; }
+          mkdir -p signed
+          scripts/sign_release_apk.sh "${apks[0]}" signed/dstv-release.apk
+
+      - name: Upload signed release APK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: dstv-android-tv-release-${{ github.sha }}
+          path: signed/dstv-release.apk
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+  # Publish versioned Android TV APKs to GitHub Releases on v* tags.
+  # Fails closed if release-cert is pinned and signing failed.
+  release:
+    name: Publish Android TV APKs to release
+    needs: [build, sign-release]
+    if: >-
+      !cancelled() && startsWith(github.ref, 'refs/tags/v')
+      && needs.build.result == 'success'
+      && (needs.sign-release.result == 'success'
+          || (needs.sign-release.result == 'skipped' && needs.build.outputs.release-cert != 'true'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download debug APK
+        uses: actions/download-artifact@v4
+        with:
+          name: dstv-android-tv-debug-${{ github.sha }}
+          path: apk/debug
+
+      - name: Download signed release APK
+        if: needs.sign-release.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: dstv-android-tv-release-${{ github.sha }}
+          path: apk/release
+
+      - name: Verify package IDs, tag version match, and name assets
+        env:
+          SIGNED: ${{ needs.sign-release.result == 'success' }}
+        run: |
+          set -euo pipefail
+          printf '%s' "${GITHUB_REF_NAME}" | grep -Eq '^v[A-Za-z0-9._-]+$' \
+            || { echo "::error::'${GITHUB_REF_NAME}' is not a valid release tag (expected v<version>)"; exit 1; }
+          expected_version="${GITHUB_REF_NAME#v}"
+          build_tools=$(ls -d "$ANDROID_HOME"/build-tools/*/ \
+            | grep -E '/[0-9]+\.[0-9]+\.[0-9]+/$' | sort -V | tail -n1)
+          aapt2="${build_tools}aapt2"
+          shopt -s nullglob
+
+          while read -r variant package suffix expected_vname; do
+            apks=(apk/$variant/*.apk)
+            [ "${#apks[@]}" -eq 1 ] \
+              || { echo "::error::expected exactly 1 $variant APK, found ${#apks[@]}: ${apks[*]}"; exit 1; }
+            got_pkg=$("$aapt2" dump packagename "${apks[0]}" < /dev/null)
+            [ "$got_pkg" = "$package" ] \
+              || { echo "::error::$variant APK package is '$got_pkg', expected '$package'"; exit 1; }
+            got_vname=$("$aapt2" dump badging "${apks[0]}" < /dev/null \
+              | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n1)
+            [ "$got_vname" = "$expected_vname" ] \
+              || { echo "::error::$variant APK versionName is '$got_vname', expected '$expected_vname'"; exit 1; }
+            mv "${apks[0]}" "apk/DSTV-${GITHUB_REF_NAME}-${suffix}.apk"
+            echo "  ok: $variant ($package, $got_vname) -> DSTV-${GITHUB_REF_NAME}-${suffix}.apk"
+          done < <(
+            if [ "$SIGNED" = true ]; then echo "release com.dreamingspanish.tv android-tv ${expected_version}"; fi
+            echo "debug com.dreamingspanish.tv.debug android-tv-debug ${expected_version}-DEBUG"
+          )
+
+      - name: Publish to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          tag="${GITHUB_REF_NAME}"
+          notes=$(mktemp)
+          cat > "$notes" <<'NOTES'
+          Pre-release build of **DSTV** (unofficial Dreaming Spanish Android TV app).
+
+          - **Android TV Release (`*-android-tv.apk`)**, when present — signed release app (`com.dreamingspanish.tv`).
+          - **Android TV Debug (`*-android-tv-debug.apk`)** — debug app (`com.dreamingspanish.tv.debug`), signed with the repository's shared debug key. Installs side-by-side alongside the release app for sideloading on Android TV / Google TV (`adb install -r DSTV-<tag>-android-tv-debug.apk`).
+          NOTES
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" \
+              --prerelease \
+              --title "DSTV $tag" \
+              --notes-file "$notes" \
+              --target "${GITHUB_SHA}" \
+            || gh release view "$tag" >/dev/null 2>&1
+          fi
+          gh release upload "$tag" apk/DSTV-*.apk --clobber
