@@ -35,7 +35,8 @@ data class HomeUiState(
     val advancedVideos: List<Video> = emptyList(),
     val featuredSeries: List<Series> = emptyList(),
     val watchedVideoIds: Set<String> = emptySet(),
-    val totalCatalogCount: Int = 0
+    val totalCatalogCount: Int = 0,
+    val unwatchedCatalogCount: Int = 0
 )
 
 class HomeViewModel(
@@ -54,6 +55,21 @@ class HomeViewModel(
         loadInitialData()
     }
 
+    private data class HomeDataSnapshot(
+        val session: AuthSession,
+        val todaySummary: DayWatchSummary?,
+        val continueWatching: List<WatchedProgress>,
+        val latestVideos: List<Video>,
+        val superbeginnerVideos: List<Video>,
+        val beginnerVideos: List<Video>,
+        val intermediateVideos: List<Video>,
+        val advancedVideos: List<Video>,
+        val featuredSeries: List<Series>,
+        val watchedVideoIds: Set<String>,
+        val totalCatalogCount: Int,
+        val unwatchedCatalogCount: Int
+    )
+
     private fun observeData() {
         viewModelScope.launch {
             combine(
@@ -65,30 +81,50 @@ class HomeViewModel(
             ) { videos, seriesList, history, session, todaySummary ->
                 val watchedIds = history.filter { it.isWatched }.map { it.videoId }.toSet()
                 val continueWatching = history.filter { !it.isWatched && it.positionSeconds > 5L }.take(15)
-                val byLevel = videos.groupBy { it.level }
+                val unwatchedVideos = videos.filter { it.id !in watchedIds }
+                val byLevel = unwatchedVideos.groupBy { it.level }
+                val unwatchedSeries = seriesList.filter { series ->
+                    series.episodeIds.isEmpty() || series.episodeIds.any { it !in watchedIds }
+                }
 
-                _uiState.value.copy(
+                HomeDataSnapshot(
                     session = session,
                     todaySummary = todaySummary,
                     continueWatching = continueWatching,
-                    latestVideos = videos.take(20),
+                    latestVideos = unwatchedVideos.take(20),
                     superbeginnerVideos = byLevel[VideoLevel.SUPERBEGINNER].orEmpty().take(20),
                     beginnerVideos = byLevel[VideoLevel.BEGINNER].orEmpty().take(20),
                     intermediateVideos = byLevel[VideoLevel.INTERMEDIATE].orEmpty().take(20),
                     advancedVideos = byLevel[VideoLevel.ADVANCED].orEmpty().take(20),
-                    featuredSeries = seriesList.take(15),
+                    featuredSeries = unwatchedSeries.take(15),
                     watchedVideoIds = watchedIds,
-                    totalCatalogCount = videos.size
+                    totalCatalogCount = videos.size,
+                    unwatchedCatalogCount = unwatchedVideos.size
                 )
-            }.collect { updated ->
-                _uiState.value = updated
+            }.collect { snapshot ->
+                _uiState.update { current ->
+                    current.copy(
+                        session = snapshot.session,
+                        todaySummary = snapshot.todaySummary,
+                        continueWatching = snapshot.continueWatching,
+                        latestVideos = snapshot.latestVideos,
+                        superbeginnerVideos = snapshot.superbeginnerVideos,
+                        beginnerVideos = snapshot.beginnerVideos,
+                        intermediateVideos = snapshot.intermediateVideos,
+                        advancedVideos = snapshot.advancedVideos,
+                        featuredSeries = snapshot.featuredSeries,
+                        watchedVideoIds = snapshot.watchedVideoIds,
+                        totalCatalogCount = snapshot.totalCatalogCount,
+                        unwatchedCatalogCount = snapshot.unwatchedCatalogCount
+                    )
+                }
             }
         }
     }
 
     fun loadInitialData(force: Boolean = false) {
         viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = it.latestVideos.isEmpty(), errorMessage = null) }
+            _uiState.update { it.copy(isLoading = it.totalCatalogCount == 0, errorMessage = null) }
             val catalogResult = coroutineScope {
                 val sessionDeferred = async { authRepository.ensureSessionInitialized() }
                 val catalogDeferred = async { catalogRepository.refreshCatalog(force = force) }
@@ -113,7 +149,7 @@ class HomeViewModel(
                 state.copy(
                     isLoading = false,
                     errorMessage = catalogResult.exceptionOrNull()?.message
-                        ?.takeIf { state.latestVideos.isEmpty() }
+                        ?.takeIf { state.totalCatalogCount == 0 }
                 )
             }
         }

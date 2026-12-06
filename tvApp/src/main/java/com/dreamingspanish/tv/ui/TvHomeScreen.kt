@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -58,7 +59,7 @@ fun TvHomeScreen(
 ) {
     val uiState by viewModel.uiState.collectAsState()
 
-    if (uiState.isLoading && uiState.latestVideos.isEmpty()) {
+    if (uiState.isLoading && uiState.totalCatalogCount == 0) {
         Box(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.Center
@@ -76,7 +77,7 @@ fun TvHomeScreen(
         return
     }
 
-    if (uiState.errorMessage != null && uiState.latestVideos.isEmpty()) {
+    if (uiState.errorMessage != null && uiState.totalCatalogCount == 0) {
         Box(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.Center
@@ -105,20 +106,34 @@ fun TvHomeScreen(
     }
 
     val firstContinueWatchingFocusRequester = remember { FocusRequester() }
+    val firstNewVideoFocusRequester = remember { FocusRequester() }
+    val columnState = rememberLazyListState()
     val continueWatchingRowState = rememberLazyListState()
+    val newVideosRowState = rememberLazyListState()
     var userHasInteracted by rememberSaveable { mutableStateOf(false) }
 
     val firstContinueWatchingId = uiState.continueWatching.firstOrNull()?.videoId
-    LaunchedEffect(firstContinueWatchingId) {
-        if (firstContinueWatchingId != null && !userHasInteracted) {
-            continueWatchingRowState.scrollToItem(0)
-            withFrameNanos { }
-            withFrameNanos { }
-            runCatching { firstContinueWatchingFocusRequester.requestFocus() }
+    val firstNewVideoId = uiState.latestVideos.firstOrNull()?.id
+    val initialFocusTarget = firstContinueWatchingId ?: firstNewVideoId
+    LaunchedEffect(initialFocusTarget, firstContinueWatchingId != null) {
+        if (initialFocusTarget != null && !userHasInteracted) {
+            columnState.scrollToItem(0)
+            if (firstContinueWatchingId != null) {
+                continueWatchingRowState.scrollToItem(0)
+                withFrameNanos { }
+                withFrameNanos { }
+                runCatching { firstContinueWatchingFocusRequester.requestFocus() }
+            } else {
+                newVideosRowState.scrollToItem(0)
+                withFrameNanos { }
+                withFrameNanos { }
+                runCatching { firstNewVideoFocusRequester.requestFocus() }
+            }
         }
     }
 
     LazyColumn(
+        state = columnState,
         modifier = Modifier
             .fillMaxSize()
             .onPreviewKeyEvent {
@@ -170,11 +185,13 @@ fun TvHomeScreen(
         if (uiState.latestVideos.isNotEmpty()) {
             item(key = "latest") {
                 VideoShelf(
-                    title = "Latest Videos",
-                    subtitle = "${uiState.totalCatalogCount} videos in catalog",
+                    title = "New Videos",
+                    subtitle = "${uiState.unwatchedCatalogCount} unwatched of ${uiState.totalCatalogCount} videos",
                     videos = uiState.latestVideos,
                     watchedIds = uiState.watchedVideoIds,
-                    onVideoClick = { onVideoClick(it.id) }
+                    onVideoClick = { onVideoClick(it.id) },
+                    rowState = newVideosRowState,
+                    firstItemFocusRequester = firstNewVideoFocusRequester
                 )
             }
         }
@@ -245,6 +262,46 @@ fun TvHomeScreen(
                 }
             }
         }
+
+        if (
+            uiState.totalCatalogCount > 0 &&
+            uiState.continueWatching.isEmpty() &&
+            uiState.latestVideos.isEmpty() &&
+            uiState.featuredSeries.isEmpty()
+        ) {
+            item(key = "all-caught-up") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 36.dp, vertical = 32.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Text(
+                        text = "You're all caught up!",
+                        color = DreamingColors.TextPrimary,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Every video in this catalog has been completed.",
+                        color = DreamingColors.TextSecondary,
+                        fontSize = 15.sp
+                    )
+                    Button(
+                        onClick = { viewModel.loadInitialData(force = true) },
+                        colors = ButtonDefaults.colors(
+                            containerColor = DreamingColors.OrangePrimary,
+                            contentColor = Color.White,
+                            focusedContainerColor = DreamingColors.OrangeBright,
+                            focusedContentColor = Color.White
+                        )
+                    ) {
+                        Text("Refresh Catalog")
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -255,19 +312,27 @@ private fun VideoShelf(
     watchedIds: Set<String>,
     onVideoClick: (Video) -> Unit,
     subtitle: String? = null,
-    accentColor: Color = DreamingColors.TextPrimary
+    accentColor: Color = DreamingColors.TextPrimary,
+    rowState: LazyListState = rememberLazyListState(),
+    firstItemFocusRequester: FocusRequester? = null
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
         SectionHeading(title = title, subtitle = subtitle, titleColor = accentColor)
         LazyRow(
+            state = rowState,
             contentPadding = PaddingValues(horizontal = 36.dp),
             horizontalArrangement = Arrangement.spacedBy(18.dp)
         ) {
-            items(videos, key = { it.id }) { video ->
+            itemsIndexed(videos, key = { _, it -> it.id }) { index, video ->
                 VideoCard(
                     video = video,
                     isWatched = video.id in watchedIds,
-                    onClick = { onVideoClick(video) }
+                    onClick = { onVideoClick(video) },
+                    modifier = if (index == 0 && firstItemFocusRequester != null) {
+                        Modifier.focusRequester(firstItemFocusRequester)
+                    } else {
+                        Modifier
+                    }
                 )
             }
         }
