@@ -26,7 +26,9 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+        env:
+          GIT_DEFAULT_HASH: sha256
         with:
           # Full history so tvApp/build.gradle.kts's `git describe --tags --always`
           # resolves the nearest v* release tag accurately.

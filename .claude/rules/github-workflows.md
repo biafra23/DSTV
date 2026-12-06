@@ -44,6 +44,9 @@ comments before modifying it.
 
 - `biafra23/DSTV` uses Git's **SHA-256** object format (64-character hex
   SHAs).
+- Every `actions/checkout` step must use `actions/checkout@v6` (or newer)
+  and/or set `env: { GIT_DEFAULT_HASH: sha256 }` so `git init` initializes a
+  SHA-256 repository before fetching.
 - Any regex validating a git commit SHA in workflows or scripts (such as
   `BASE_SHA` in `claude-review.yml` or queue refs in `pr-scope.yml`) **must**
   match `[0-9a-f]{40,64}` — never hardcode `{40}`.

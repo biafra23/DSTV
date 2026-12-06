@@ -40,7 +40,9 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+        env:
+          GIT_DEFAULT_HASH: sha256
         with:
           # Full history so tvApp/build.gradle.kts's `git describe --tags --always`
           # stamps the exact tag version into versionName.
@@ -189,6 +191,8 @@ jobs:
     steps:
       - name: Check out signing script and pinned certificate only
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        env:
+          GIT_DEFAULT_HASH: sha256
         with:
           sparse-checkout: |
             scripts/sign_release_apk.sh

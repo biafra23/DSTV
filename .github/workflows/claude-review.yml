@@ -62,7 +62,9 @@ jobs:
       fallback: ${{ steps.unposted.outputs.safe }}
       prompt: ${{ steps.prompt.outputs.text }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        env:
+          GIT_DEFAULT_HASH: sha256
         with:
           fetch-depth: 1
 
@@ -209,7 +211,9 @@ jobs:
       pull-requests: write
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        env:
+          GIT_DEFAULT_HASH: sha256
         with:
           fetch-depth: 1
 
