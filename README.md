@@ -1,2 +1,2 @@
 # DSTV
-Unofficieal DreamingSpanish Android TV app
+Unofficial DreamingSpanish Android TV app
